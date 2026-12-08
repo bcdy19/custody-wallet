@@ -1,0 +1,32 @@
+# Local stack: Postgres for the wallet state and Anvil as the chain (a block every 2 seconds).
+services:
+  postgres:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: custody
+      POSTGRES_PASSWORD: custody
+      POSTGRES_DB: custody_wallet
+    ports:
+      - 127.0.0.1:54350:5432
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U custody -d custody_wallet"]
+      interval: 2s
+      retries: 30
+
+  # Keeps the state of the last 256 blocks only; full history grows without bound on a chain that
+  # runs for days.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--chain-id", "31337", "--block-time", "2", "--prune-history", "256"]
+    ports:
+      - 127.0.0.1:8547:8545
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres:

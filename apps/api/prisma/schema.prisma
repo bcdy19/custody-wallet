@@ -1,0 +1,335 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// The chain this database belongs to. Written on first start; a later start against another chain
+// refuses to run, so addresses and balances from one chain never mix with another's.
+model Network {
+  id        Int      @id @default(1)
+  chainId   BigInt   @map("chain_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("network")
+}
+
+// The extended public key deposit addresses are derived from, and the next child index to hand out.
+// The API holds only this public key; the private keys stay with the sweeper.
+model HdRoot {
+  id        Int      @id @default(1)
+  xpub      String
+  nextIndex Int      @default(0) @map("next_index")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("hd_root")
+}
+
+// A customer of the service, known to the outside by externalId.
+model Account {
+  id             Int                 @id @default(autoincrement())
+  externalId     String              @unique @map("external_id")
+  createdAt      DateTime            @default(now()) @map("created_at")
+  depositAddress DepositAddress?
+  addresses      WithdrawalAddress[]
+  withdrawals    Withdrawal[]
+
+  @@map("accounts")
+}
+
+// One deposit address per account: child hdIndex of the HD root. Stored lowercase.
+model DepositAddress {
+  id        Int       @id @default(autoincrement())
+  accountId Int       @unique @map("account_id")
+  hdIndex   Int       @unique @map("hd_index")
+  address   String    @unique
+  createdAt DateTime  @default(now()) @map("created_at")
+  account   Account   @relation(fields: [accountId], references: [id])
+  deposits  Deposit[]
+  sweeps    Sweep[]
+
+  @@map("deposit_addresses")
+}
+
+// An asset the service accepts: native ETH (contract null) or an ERC-20.
+model Asset {
+  id          Int           @id @default(autoincrement())
+  symbol      String
+  decimals    Int
+  contract    String?       @unique
+  // Smallest amount worth moving to the treasury, in the asset's smallest unit.
+  sweepMin    Decimal       @default(0) @map("sweep_min") @db.Decimal(78, 0)
+  // Won per whole unit, set by the operator. Withdrawal limits and the Travel Rule threshold are in won.
+  krwPrice    BigInt?       @map("krw_price")
+  createdAt   DateTime      @default(now()) @map("created_at")
+  deposits    Deposit[]
+  entries     LedgerEntry[]
+  sweeps      Sweep[]
+  withdrawals Withdrawal[]
+
+  @@map("assets")
+}
+
+// Blocks the deposit scanner has read, with their parent hash. A new block whose parent hash differs
+// from the stored hash means the chain reorganised below it.
+model ScannedBlock {
+  number     BigInt   @id
+  hash       String   @unique
+  parentHash String   @map("parent_hash")
+  scannedAt  DateTime @default(now()) @map("scanned_at")
+
+  @@map("scanned_blocks")
+}
+
+enum DepositStatus {
+  pending // in a block, not yet deep enough
+  confirmed // credited to the customer
+  reorged // its block left the chain before it was credited
+  reversed // its block left the chain after it was credited; a reversal journal undid the credit
+}
+
+// A transfer into a deposit address, as seen in one block. If a reorg moves the same transaction into
+// another block, that is a new row; the old one stays as reorged.
+model Deposit {
+  id               Int            @id @default(autoincrement())
+  assetId          Int            @map("asset_id")
+  depositAddressId Int            @map("deposit_address_id")
+  txHash           String         @map("tx_hash")
+  logIndex         Int            @map("log_index") // -1 for a native ETH transfer
+  blockNumber      BigInt         @map("block_number")
+  blockHash        String         @map("block_hash")
+  fromAddress      String         @map("from_address")
+  amount           Decimal        @db.Decimal(78, 0)
+  status           DepositStatus  @default(pending)
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+  asset            Asset          @relation(fields: [assetId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  depositAddress   DepositAddress @relation(fields: [depositAddressId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([blockHash, txHash, logIndex])
+  @@index([status, blockNumber])
+  @@index([depositAddressId])
+  @@map("deposits")
+}
+
+// One balanced set of ledger entries. (kind, ref) makes each business event post at most once.
+model Journal {
+  id        Int           @id @default(autoincrement())
+  kind      String
+  ref       String
+  createdAt DateTime      @default(now()) @map("created_at")
+  entries   LedgerEntry[]
+
+  @@unique([kind, ref])
+  @@map("journals")
+}
+
+// Signed amounts in the asset's smallest unit. For each journal and asset the amounts sum to zero.
+// Asset accounts (wallet:*) grow with positive amounts; liabilities (customer:*) with negative ones.
+model LedgerEntry {
+  id        Int     @id @default(autoincrement())
+  journalId Int     @map("journal_id")
+  account   String
+  assetId   Int     @map("asset_id")
+  amount    Decimal @db.Decimal(78, 0)
+  journal   Journal @relation(fields: [journalId], references: [id])
+  asset     Asset   @relation(fields: [assetId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([account, assetId])
+  @@index([journalId])
+  @@map("ledger_entries")
+}
+
+enum SweepStatus {
+  topup_sent // the gas wallet sent ETH for the token transfer's gas
+  sweep_sent // the deposit address sent the asset to the treasury
+  done
+  failed
+}
+
+// Moving one asset from one deposit address to the treasury. Signed transactions are stored before
+// they are broadcast and resent byte for byte, so a restart never signs a second one for the same step.
+model Sweep {
+  id               Int            @id @default(autoincrement())
+  depositAddressId Int            @map("deposit_address_id")
+  assetId          Int            @map("asset_id")
+  amount           Decimal        @db.Decimal(78, 0)
+  status           SweepStatus
+  topupTx          String?        @map("topup_tx")
+  topupRaw         String?        @map("topup_raw")
+  sweepTx          String?        @map("sweep_tx")
+  sweepRaw         String?        @map("sweep_raw")
+  lastSentAt       DateTime       @default(now()) @map("last_sent_at")
+  error            String?
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+  depositAddress   DepositAddress @relation(fields: [depositAddressId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  asset            Asset          @relation(fields: [assetId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([status])
+  @@index([topupTx])
+  @@map("sweeps")
+}
+
+// Which instance runs a singleton worker, until when. Taken over once it expires.
+model WorkerLease {
+  name      String   @id
+  owner     String
+  expiresAt DateTime @map("expires_at")
+
+  @@map("worker_leases")
+}
+
+// Withdrawal limits and thresholds. One row; every change bumps version, and each withdrawal records
+// the version it was checked against.
+model Policy {
+  id                   Int      @id @default(1)
+  perTxLimitKrw        BigInt   @map("per_tx_limit_krw")
+  dailyLimitKrw        BigInt   @map("daily_limit_krw")
+  // Transfers at or above this need originator and beneficiary information (Travel Rule).
+  travelRuleKrw        BigInt   @map("travel_rule_krw")
+  // A new address book entry can be used only after this many seconds.
+  cooldownSec          Int      @map("cooldown_sec")
+  // Sub-threshold withdrawals inside this window are looked at together for structuring.
+  structuringWindowSec Int      @map("structuring_window_sec")
+  structuringCount     Int      @map("structuring_count")
+  version              Int      @default(1)
+  updatedAt            DateTime @default(now()) @map("updated_at")
+
+  @@map("policy")
+}
+
+// An account's withdrawal address book. Withdrawals go only to active entries. The beneficiary fields
+// are what the Travel Rule asks for; a transfer over the threshold needs them filled in.
+model WithdrawalAddress {
+  id              Int         @id @default(autoincrement())
+  accountId       Int         @map("account_id")
+  address         String
+  label           String
+  beneficiaryName String?     @map("beneficiary_name")
+  walletType      WalletType? @map("wallet_type")
+  vaspName        String?     @map("vasp_name")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  removedAt       DateTime?   @map("removed_at")
+  account         Account     @relation(fields: [accountId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([accountId])
+  @@map("withdrawal_addresses")
+}
+
+enum WalletType {
+  vasp // an account at another exchange or custodian
+  self_hosted // a wallet the beneficiary holds the key to
+}
+
+// Addresses withdrawals must never go to, such as the digital currency addresses on the OFAC SDN list.
+model SanctionedAddress {
+  address String   @id
+  source  String
+  addedAt DateTime @default(now()) @map("added_at")
+
+  @@map("sanctioned_addresses")
+}
+
+enum WithdrawalStatus {
+  rejected // failed a check, or an operator turned it down in review; nothing is held
+  review // flagged; the amount is held until an operator decides
+  queued // in the treasury Safe's queue: signing, waiting for its nonce, or being executed
+  cancelling // stopped; held until a cancelling Safe transaction uses up its nonce
+  cancelled // the hold went back to the customer
+  done // executed on chain
+}
+
+model Withdrawal {
+  id            Int              @id @default(autoincrement())
+  accountId     Int              @map("account_id")
+  // The caller's id for the request. The same (account, requestId) returns the first result.
+  requestId     String           @map("request_id")
+  assetId       Int              @map("asset_id")
+  toAddress     String           @map("to_address")
+  amount        Decimal          @db.Decimal(78, 0)
+  krwPrice      BigInt?          @map("krw_price")
+  krwValue      BigInt?          @map("krw_value")
+  status        WithdrawalStatus
+  // Each policy check with its outcome, in the order run.
+  checks        Json
+  // Beneficiary information copied from the address book entry when the Travel Rule applied.
+  travelRule    Json?            @map("travel_rule")
+  policyVersion Int              @map("policy_version")
+  reason        String?
+  createdAt     DateTime         @default(now()) @map("created_at")
+  updatedAt     DateTime         @updatedAt @map("updated_at")
+  account       Account          @relation(fields: [accountId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  asset         Asset            @relation(fields: [assetId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  safeTxs       SafeTx[]
+
+  @@unique([accountId, requestId])
+  @@index([accountId, createdAt])
+  @@index([status])
+  @@map("withdrawals")
+}
+
+// The next nonce to hand out for each treasury Safe. Starts at the Safe's on-chain nonce.
+model SafeNonce {
+  safe      String @id
+  nextNonce Int    @map("next_nonce")
+
+  @@map("safe_nonces")
+}
+
+enum SafeTxKind {
+  withdrawal
+  cancel // a zero-value call to the Safe itself that uses up the nonce of a withdrawal being stopped
+}
+
+enum SafeTxStatus {
+  signing // fewer signatures than the threshold
+  ready // enough signatures; executed once the Safe nonce reaches it
+  sent // execTransaction broadcast
+  executed
+  replaced // a cancel took its nonce, or another transaction used it; it will not be executed by the service
+}
+
+// A transaction of the treasury Safe. Signatures are bound to the nonce, so a nonce once handed out is
+// always used up on chain, by this transaction or by a cancel at the same nonce.
+model SafeTx {
+  id           Int             @id @default(autoincrement())
+  safe         String
+  nonce        Int
+  kind         SafeTxKind
+  withdrawalId Int?            @map("withdrawal_id")
+  to           String
+  value        Decimal         @db.Decimal(78, 0)
+  data         String
+  safeTxHash   String          @unique @map("safe_tx_hash")
+  status       SafeTxStatus
+  // Block number when the transaction was created; logs are searched from here.
+  fromBlock    BigInt          @map("from_block")
+  execTx       String?         @map("exec_tx")
+  execRaw      String?         @map("exec_raw")
+  lastSentAt   DateTime?       @map("last_sent_at")
+  error        String?
+  createdAt    DateTime        @default(now()) @map("created_at")
+  updatedAt    DateTime        @updatedAt @map("updated_at")
+  withdrawal   Withdrawal?     @relation(fields: [withdrawalId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  signatures   SafeSignature[]
+
+  @@index([safe, nonce])
+  @@index([status])
+  @@map("safe_txs")
+}
+
+model SafeSignature {
+  id        Int      @id @default(autoincrement())
+  safeTxId  Int      @map("safe_tx_id")
+  signer    String
+  signature String
+  createdAt DateTime @default(now()) @map("created_at")
+  safeTx    SafeTx   @relation(fields: [safeTxId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([safeTxId, signer])
+  @@map("safe_signatures")
+}
